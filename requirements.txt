@@ -1,0 +1,1745 @@
+pip install mediapipe==0.10.9 opencv-python numpy tqdm onnx onnxruntime torch scikit-learn onnxscript
+python 3.10.11
+
+
+
+version 1 of training 
+check this code for sign language model.
+i adjust my data, its a 50 words, 600 static images per words 
+
+landmark extractor
+import cv2
+import numpy as np
+import mediapipe as mp
+
+mp_hands = mp.solutions.hands
+
+class HandLandmarkExtractor:
+    def __init__(
+        self,
+        static_image_mode=True,
+        max_num_hands=2,
+        min_detection_confidence=0.5
+    ):
+        self.hands = mp_hands.Hands(
+            static_image_mode=static_image_mode,
+            max_num_hands=max_num_hands,
+            min_detection_confidence=min_detection_confidence
+        )
+
+    def extract(self, image_bgr):
+        """
+        image_bgr: OpenCV image (BGR)
+        returns: np.array shape (126,) or None
+        """
+
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        results = self.hands.process(image_rgb)
+
+        # Prepare empty hands
+        left_hand = np.zeros((21, 3), dtype=np.float32)
+        right_hand = np.zeros((21, 3), dtype=np.float32)
+
+        if not results.multi_hand_landmarks:
+            return None
+
+        for hand_landmarks, handedness in zip(
+            results.multi_hand_landmarks,
+            results.multi_handedness
+        ):
+            label = handedness.classification[0].label  # "Left" or "Right"
+
+            landmarks = np.array(
+                [[lm.x, lm.y, lm.z] for lm in hand_landmarks.landmark],
+                dtype=np.float32
+            )
+
+            # Normalize relative to wrist (landmark 0)
+            landmarks -= landmarks[0]
+
+            if label == "Left":
+                left_hand = landmarks
+            elif label == "Right":
+                right_hand = landmarks
+
+        # Flatten to 126 features
+        features = np.concatenate(
+            [left_hand.flatten(), right_hand.flatten()]
+        )
+
+        return features 
+
+dataset builder
+import os
+import cv2
+import json
+import numpy as np
+from tqdm import tqdm
+from landmark_extractor import HandLandmarkExtractor
+
+DATASET_DIR = "data"
+OUTPUT_DIR = "output2.0"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+def build_dataset():
+    extractor = HandLandmarkExtractor()
+    X = []
+    y = []
+
+    label_map = {}
+    current_label = 0
+
+    classes = sorted(os.listdir(DATASET_DIR))
+
+    for class_name in classes:
+        class_path = os.path.join(DATASET_DIR, class_name)
+        if not os.path.isdir(class_path):
+            continue
+
+        label_map[current_label] = class_name
+        images = os.listdir(class_path)
+
+        print(f"\nProcessing '{class_name}' ({len(images)} images)")
+
+        for img_name in tqdm(images):
+            img_path = os.path.join(class_path, img_name)
+            img = cv2.imread(img_path)
+
+            if img is None:
+                continue
+
+            features = extractor.extract(img)
+            if features is None:
+                continue
+
+            X.append(features)
+            y.append(current_label)
+
+        current_label += 1
+
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y, dtype=np.int64)
+
+    np.save(os.path.join(OUTPUT_DIR, "X.npy"), X)
+    np.save(os.path.join(OUTPUT_DIR, "y.npy"), y)
+
+    with open(os.path.join(OUTPUT_DIR, "labels.json"), "w") as f:
+        json.dump(label_map, f, indent=2)
+
+    print("\n✅ Dataset build complete")
+    print("X shape:", X.shape)
+    print("y shape:", y.shape)
+    print("Classes:", len(label_map))
+
+
+if __name__ == "__main__":
+    build_dataset()
+
+train
+import os
+import json
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import train_test_split
+from tqdm import tqdm
+
+# ---------------- CONFIG ----------------
+DATA_DIR = "output2.0"
+MODEL_DIR = "output2.0/model"
+BATCH_SIZE = 64
+EPOCHS = 100
+LR = 1e-3
+PATIENCE = 10
+DEVICE = "cpu"
+# ----------------------------------------
+
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+# ---------------- DATASET ----------------
+class SignDataset(Dataset):
+    def __init__(self, X, y):
+        self.X = torch.tensor(X, dtype=torch.float32)
+        self.y = torch.tensor(y, dtype=torch.long)
+
+    def __len__(self):
+        return len(self.y)
+
+    def __getitem__(self, idx):
+        return self.X[idx], self.y[idx]
+
+# ---------------- MODEL ----------------
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(126, 256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+# ---------------- TRAIN ----------------
+def train():
+    X = np.load(os.path.join(DATA_DIR, "X.npy"))
+    y = np.load(os.path.join(DATA_DIR, "y.npy"))
+
+    with open(os.path.join(DATA_DIR, "labels.json")) as f:
+        labels = json.load(f)
+
+    num_classes = len(labels)
+
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=42
+    )
+
+    train_ds = SignDataset(X_train, y_train)
+    val_ds = SignDataset(X_val, y_val)
+
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE)
+
+    model = SignMLP(num_classes).to(DEVICE)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+
+    best_val_loss = float("inf")
+    patience_counter = 0
+
+    for epoch in range(1, EPOCHS + 1):
+        # ---- TRAIN ----
+        model.train()
+        train_loss = 0
+
+        for Xb, yb in tqdm(train_loader, desc=f"Epoch {epoch}"):
+            optimizer.zero_grad()
+            logits = model(Xb)
+            loss = criterion(logits, yb)
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item()
+
+        train_loss /= len(train_loader)
+
+        # ---- VALIDATE ----
+        model.eval()
+        val_loss = 0
+        correct = 0
+        total = 0
+
+        with torch.no_grad():
+            for Xb, yb in val_loader:
+                logits = model(Xb)
+                loss = criterion(logits, yb)
+                val_loss += loss.item()
+
+                preds = logits.argmax(dim=1)
+                correct += (preds == yb).sum().item()
+                total += yb.size(0)
+
+        val_loss /= len(val_loader)
+        val_acc = correct / total * 100
+
+        print(
+            f"Epoch {epoch} | "
+            f"Train Loss: {train_loss:.4f} | "
+            f"Val Loss: {val_loss:.4f} | "
+            f"Val Acc: {val_acc:.2f}%"
+        )
+
+        # ---- EARLY STOPPING ----
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            patience_counter = 0
+            torch.save(model.state_dict(), os.path.join(MODEL_DIR, "best_model.pt"))
+            print("✅ Saved best model")
+        else:
+            patience_counter += 1
+            if patience_counter >= PATIENCE:
+                print("⏹ Early stopping")
+                break
+
+    print("🎉 Training complete")
+
+if __name__ == "__main__":
+    train()
+ 
+export onnx
+import torch
+import torch.nn as nn
+import json
+import os
+
+MODEL_DIR = "output2.0/model"
+DATA_DIR = "output2.0"
+ONNX_PATH = os.path.join(MODEL_DIR, "sign_model.onnx")
+
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(126, 256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.Dropout(0.2),      # 🔴 THIS WAS MISSING
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+with open(os.path.join(DATA_DIR, "labels.json")) as f:
+    labels = json.load(f)
+
+num_classes = len(labels)
+
+model = SignMLP(num_classes)
+model.load_state_dict(torch.load(os.path.join(MODEL_DIR, "best_model.pt")))
+model.eval()
+
+dummy_input = torch.randn(1, 126)
+
+torch.onnx.export(
+    model,
+    dummy_input,
+    ONNX_PATH,
+    input_names=["input"],
+    output_names=["output"],
+    dynamic_axes={"input": {0: "batch"}},
+    opset_version=12
+)
+
+print("✅ ONNX model saved to:", ONNX_PATH) 
+
+onnx infer
+import onnxruntime as ort
+import numpy as np
+import json
+
+class SignONNX:
+    def __init__(self, model_path, labels_path):
+        self.session = ort.InferenceSession(
+            model_path,
+            providers=["CPUExecutionProvider"]
+        )
+
+        with open(labels_path) as f:
+            self.labels = json.load(f)
+
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+
+    def predict(self, features):
+        """
+        features: np.array shape (126,)
+        """
+        x = features.astype(np.float32)[None, :]
+        logits = self.session.run(
+            [self.output_name],
+            {self.input_name: x}
+        )[0]
+
+        idx = int(np.argmax(logits))
+        confidence = float(np.max(logits))
+        return self.labels[str(idx)], confidence
+
+realtime demo
+import cv2
+from landmark_extractor import HandLandmarkExtractor
+from onnx_infer import SignONNX
+
+extractor = HandLandmarkExtractor()
+model = SignONNX(
+    "output2.0/model/sign_model.onnx",
+    "output2.0/labels.json"
+)
+
+cap = cv2.VideoCapture(0)
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    features = extractor.extract(frame)
+
+    if features is not None:
+        label, conf = model.predict(features)
+        if conf > 0.8:
+            cv2.putText(
+                frame,
+                f"{label} ({conf:.2f})",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0, 255, 0),
+                2
+            )
+
+    cv2.imshow("Sign Language Inference", frame)
+    if cv2.waitKey(1) & 0xFF == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+ 
+
+
+
+
+
+version 2 of training
+landmark extractor
+import cv2
+import numpy as np
+import mediapipe as mp
+
+mp_hands = mp.solutions.hands
+
+class HandLandmarkExtractor:
+    def __init__(
+        self,
+        static_image_mode=True,
+        max_num_hands=2,
+        min_detection_confidence=0.5
+    ):
+        self.hands = mp_hands.Hands(
+            static_image_mode=static_image_mode,
+            max_num_hands=max_num_hands,
+            min_detection_confidence=min_detection_confidence
+        )
+
+    def extract(self, image_bgr):
+        """
+        Returns: np.array shape (126,) or None
+        """
+
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        results = self.hands.process(image_rgb)
+
+        if not results.multi_hand_landmarks:
+            return None
+
+        hands_data = []
+
+        for hand_landmarks in results.multi_hand_landmarks:
+            landmarks = np.array(
+                [[lm.x, lm.y, lm.z] for lm in hand_landmarks.landmark],
+                dtype=np.float32
+            )
+
+            # Normalize relative to wrist
+            landmarks -= landmarks[0]
+
+            # Scale normalization (palm size)
+            scale = np.linalg.norm(landmarks[9]) + 1e-6
+            landmarks /= scale
+
+            hands_data.append(landmarks)
+
+        # Sort hands by x-position (canonical left → right)
+        hands_data.sort(key=lambda lm: lm[0, 0])
+
+        left_hand = hands_data[0] if len(hands_data) > 0 else np.zeros((21, 3), np.float32)
+        right_hand = hands_data[1] if len(hands_data) > 1 else np.zeros((21, 3), np.float32)
+
+        features = np.concatenate([
+            left_hand.flatten(),
+            right_hand.flatten()
+        ])
+
+        return features
+
+
+dataset builder
+import os
+import cv2
+import json
+import numpy as np
+from tqdm import tqdm
+from landmark_extractor import HandLandmarkExtractor
+
+DATASET_DIR = "dataset"
+OUTPUT_DIR = "output4.0final"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+def build_dataset():
+    extractor = HandLandmarkExtractor()
+    X, y = [], []
+
+    label_map = {}
+    current_label = 0
+
+    classes = sorted(os.listdir(DATASET_DIR))
+
+    for class_name in classes:
+        class_path = os.path.join(DATASET_DIR, class_name)
+        if not os.path.isdir(class_path):
+            continue
+
+        label_map[current_label] = class_name
+        images = os.listdir(class_path)
+
+        skipped = 0
+        print(f"\nProcessing '{class_name}' ({len(images)} images)")
+
+        for img_name in tqdm(images):
+            img_path = os.path.join(class_path, img_name)
+            img = cv2.imread(img_path)
+
+            if img is None:
+                skipped += 1
+                continue
+
+            features = extractor.extract(img)
+            if features is None:
+                skipped += 1
+                continue
+
+            X.append(features)
+            y.append(current_label)
+
+        print(f"Skipped {skipped} images")
+        current_label += 1
+
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y, dtype=np.int64)
+
+    np.save(os.path.join(OUTPUT_DIR, "X.npy"), X)
+    np.save(os.path.join(OUTPUT_DIR, "y.npy"), y)
+
+    with open(os.path.join(OUTPUT_DIR, "labels.json"), "w") as f:
+        json.dump(label_map, f, indent=2)
+
+    print("\n✅ Dataset build complete")
+    print("X shape:", X.shape)
+    print("y shape:", y.shape)
+    print("Classes:", len(label_map))
+
+if __name__ == "__main__":
+    build_dataset()
+
+
+
+train
+import os
+import json
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import train_test_split
+from tqdm import tqdm
+
+DATA_DIR = "output4.0final"
+MODEL_DIR = "output4.0final/model"
+BATCH_SIZE = 64
+EPOCHS = 100
+LR = 1e-3
+PATIENCE = 10
+DEVICE = "cpu"
+
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+class SignDataset(Dataset):
+    def __init__(self, X, y, augment=False):
+        self.X = torch.tensor(X, dtype=torch.float32)
+        self.y = torch.tensor(y, dtype=torch.long)
+        self.augment = augment
+
+    def __len__(self):
+        return len(self.y)
+
+    def __getitem__(self, idx):
+        x = self.X[idx]
+        if self.augment:
+            x = x + torch.randn_like(x) * 0.01
+        return x, self.y[idx]
+
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(126, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+def train():
+    X = np.load(os.path.join(DATA_DIR, "X.npy"))
+    y = np.load(os.path.join(DATA_DIR, "y.npy"))
+
+    with open(os.path.join(DATA_DIR, "labels.json")) as f:
+        labels = json.load(f)
+
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=42
+    )
+
+    # Global normalization
+    mean = X_train.mean(axis=0)
+    std = X_train.std(axis=0) + 1e-6
+
+    np.save(os.path.join(DATA_DIR, "mean.npy"), mean)
+    np.save(os.path.join(DATA_DIR, "std.npy"), std)
+
+    X_train = (X_train - mean) / std
+    X_val = (X_val - mean) / std
+
+    train_ds = SignDataset(X_train, y_train, augment=True)
+    val_ds = SignDataset(X_val, y_val)
+
+    train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE)
+
+    model = SignMLP(len(labels)).to(DEVICE)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=LR)
+
+    best_loss = float("inf")
+    patience = 0
+
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        train_loss = 0
+
+        for Xb, yb in tqdm(train_loader, desc=f"Epoch {epoch}"):
+            optimizer.zero_grad()
+            loss = criterion(model(Xb), yb)
+            loss.backward()
+            optimizer.step()
+            train_loss += loss.item()
+
+        model.eval()
+        val_loss, correct, total = 0, 0, 0
+
+        with torch.no_grad():
+            for Xb, yb in val_loader:
+                logits = model(Xb)
+                loss = criterion(logits, yb)
+                val_loss += loss.item()
+                preds = logits.argmax(1)
+                correct += (preds == yb).sum().item()
+                total += yb.size(0)
+
+        val_loss /= len(val_loader)
+        acc = correct / total * 100
+
+        print(f"Train {train_loss:.4f} | Val {val_loss:.4f} | Acc {acc:.2f}%")
+
+        if val_loss < best_loss:
+            best_loss = val_loss
+            patience = 0
+            torch.save(model.state_dict(), os.path.join(MODEL_DIR, "best_model.pt"))
+            print("✅ Saved best model")
+        else:
+            patience += 1
+            if patience >= PATIENCE:
+                print("⏹ Early stopping")
+                break
+
+if __name__ == "__main__":
+    train()
+
+
+export onnx
+import torch
+import torch.nn as nn
+import json
+import os
+
+DATA_DIR = "output4.0final"
+MODEL_DIR = "output4.0final/model"
+ONNX_PATH = os.path.join(MODEL_DIR, "sign_model.onnx")
+
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(126, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(256, 128),
+            nn.BatchNorm1d(128),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+with open(os.path.join(DATA_DIR, "labels.json")) as f:
+    labels = json.load(f)
+
+model = SignMLP(len(labels))
+model.load_state_dict(torch.load(os.path.join(MODEL_DIR, "best_model.pt")))
+model.eval()
+
+dummy = torch.randn(1, 126)
+
+torch.onnx.export(
+    model,
+    dummy,
+    ONNX_PATH,
+    input_names=["input"],
+    output_names=["output"],
+    dynamic_axes={"input": {0: "batch"}},
+    opset_version=12
+)
+
+print("✅ ONNX exported")
+
+
+onnx infer
+import onnxruntime as ort
+import numpy as np
+import json
+
+class SignONNX:
+    def __init__(self, model_path, labels_path, mean_path, std_path):
+        self.session = ort.InferenceSession(
+            model_path,
+            providers=["CPUExecutionProvider"]
+        )
+
+        with open(labels_path) as f:
+            self.labels = json.load(f)
+
+        self.mean = np.load(mean_path)
+        self.std = np.load(std_path)
+
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+
+    def predict(self, features):
+        x = (features - self.mean) / self.std
+        x = x.astype(np.float32)[None, :]
+
+        logits = self.session.run(
+            [self.output_name],
+            {self.input_name: x}
+        )[0]
+
+        exp = np.exp(logits - logits.max())
+        probs = exp / exp.sum(axis=1, keepdims=True)
+
+        idx = int(np.argmax(probs))
+        return self.labels[str(idx)], float(probs[0, idx])
+
+
+
+realtime demo
+import cv2
+from collections import deque
+from landmark_extractor import HandLandmarkExtractor
+from onnx_infer import SignONNX
+
+extractor = HandLandmarkExtractor()
+model = SignONNX(
+    "output4.0final/model/sign_model.onnx",
+    "output4.0final/labels.json",
+    "output4.0final/mean.npy",
+    "output4.0final/std.npy"
+)
+
+cap = cv2.VideoCapture(0)
+history = deque(maxlen=7)
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    features = extractor.extract(frame)
+
+    if features is not None:
+        label, conf = model.predict(features)
+        history.append((label, conf))
+
+    if history:
+        best_label, best_conf = max(history, key=lambda x: x[1])
+        if best_conf > 0.8:
+            cv2.putText(
+                frame,
+                f"{best_label} ({best_conf:.2f})",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0, 255, 0),
+                2
+            )
+
+    cv2.imshow("Sign Language Inference", frame)
+    if cv2.waitKey(1) & 0xFF == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+
+
+
+
+///////////////Version3oftraining
+version 3 of training
+import cv2
+import numpy as np
+import mediapipe as mp
+
+mp_hands = mp.solutions.hands
+mp_face = mp.solutions.face_mesh
+
+
+class HandLandmarkExtractor:
+    def __init__(
+        self,
+        static_image_mode=True,
+        max_num_hands=2,
+        min_detection_confidence=0.7,
+        min_tracking_confidence=0.5,
+    ):
+        self.hands = mp_hands.Hands(
+            static_image_mode=static_image_mode,
+            max_num_hands=max_num_hands,
+            min_detection_confidence=min_detection_confidence,
+            min_tracking_confidence=min_tracking_confidence,
+        )
+
+        self.face = mp_face.FaceMesh(
+            static_image_mode=static_image_mode,
+            max_num_faces=1,
+            refine_landmarks=False,
+            min_detection_confidence=0.7,
+            min_tracking_confidence=min_tracking_confidence,
+        )
+
+    def _normalize(self, landmarks):
+        global_center = landmarks.mean(axis=0)
+
+        landmarks = landmarks - landmarks[0]
+        scale = np.linalg.norm(landmarks[9]) + 1e-6
+        landmarks = landmarks / scale
+
+        return landmarks, global_center
+
+    def _get_face_points(self, results):
+        if not results.multi_face_landmarks:
+            return None, 1.0
+
+        face_landmarks = results.multi_face_landmarks[0]
+
+        indices = {
+            "nose": 1,
+            "chin": 152,
+            "forehead": 10,
+            "left_cheek": 234,
+            "right_cheek": 454
+        }
+
+        points = {}
+
+        for name, idx in indices.items():
+            lm = face_landmarks.landmark[idx]
+            points[name] = np.array([lm.x, lm.y, lm.z], dtype=np.float32)
+
+        # Face scale normalization (chin to forehead distance)
+        face_scale = np.linalg.norm(
+            points["chin"] - points["forehead"]
+        ) + 1e-6
+
+        return points, face_scale
+
+    def _compute_thumb_distances(self, thumb_tip, face_points, face_scale):
+        distances = []
+
+        for key in ["nose", "chin", "forehead", "left_cheek", "right_cheek"]:
+            if face_points is None:
+                distances.append(0.0)
+            else:
+                dist = np.linalg.norm(thumb_tip - face_points[key])
+                dist /= face_scale  # scale-invariant
+                distances.append(dist)
+
+        return np.array(distances, dtype=np.float32)
+
+    def extract(self, image_bgr):
+        image_bgr = cv2.resize(image_bgr, (640, 480))
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+
+        hand_results = self.hands.process(image_rgb)
+        face_results = self.face.process(image_rgb)
+
+        face_points, face_scale = self._get_face_points(face_results)
+
+        if not hand_results.multi_hand_landmarks:
+            return None
+
+        left_hand = np.zeros((21, 3), dtype=np.float32)
+        right_hand = np.zeros((21, 3), dtype=np.float32)
+
+        left_global = np.zeros(3, dtype=np.float32)
+        right_global = np.zeros(3, dtype=np.float32)
+
+        left_distances = np.zeros(5, dtype=np.float32)
+        right_distances = np.zeros(5, dtype=np.float32)
+
+        for hand_landmarks, handedness in zip(
+            hand_results.multi_hand_landmarks,
+            hand_results.multi_handedness
+        ):
+            landmarks = np.array(
+                [[lm.x, lm.y, lm.z] for lm in hand_landmarks.landmark],
+                dtype=np.float32
+            )
+
+            normalized, global_center = self._normalize(landmarks)
+
+            thumb_tip = landmarks[4]
+
+            distances = self._compute_thumb_distances(
+                thumb_tip,
+                face_points,
+                face_scale
+            )
+
+            label = handedness.classification[0].label
+
+            if label == "Left":
+                left_hand = normalized
+                left_global = global_center
+                left_distances = distances
+            else:
+                right_hand = normalized
+                right_global = global_center
+                right_distances = distances
+
+        features = np.concatenate([
+            left_hand.flatten(),
+            right_hand.flatten(),
+            left_global,
+            right_global,
+            left_distances,
+            right_distances
+        ])
+
+        return features
+
+
+dataset builder
+import os
+import cv2
+import json
+import numpy as np
+from tqdm import tqdm
+from landmark_extractor import HandLandmarkExtractor
+
+DATASET_DIR = "dataset"
+OUTPUT_DIR = "output_static_v2"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+def build_dataset():
+    extractor = HandLandmarkExtractor()
+
+    X, y = [], []
+    label_map = {}
+
+    classes = sorted([
+        d for d in os.listdir(DATASET_DIR)
+        if os.path.isdir(os.path.join(DATASET_DIR, d))
+    ])
+
+    print(f"\nFound {len(classes)} classes")
+
+    for idx, class_name in enumerate(classes):
+        label_map[idx] = class_name
+        class_path = os.path.join(DATASET_DIR, class_name)
+
+        images = [
+            f for f in os.listdir(class_path)
+            if f.lower().endswith((".jpg", ".jpeg", ".png"))
+        ]
+
+        print(f"\nProcessing '{class_name}' ({len(images)} images)")
+
+        skipped = 0
+
+        for img_name in tqdm(images):
+            img_path = os.path.join(class_path, img_name)
+            img = cv2.imread(img_path)
+
+            if img is None:
+                skipped += 1
+                continue
+
+            features = extractor.extract(img)
+
+            if features is None:
+                skipped += 1
+                continue
+
+            X.append(features)
+            y.append(idx)
+
+        print(f"Skipped {skipped} images")
+
+    X = np.array(X, dtype=np.float32)
+    y = np.array(y, dtype=np.int64)
+
+    perm = np.random.permutation(len(X))
+    X, y = X[perm], y[perm]
+
+    np.save(os.path.join(OUTPUT_DIR, "X.npy"), X)
+    np.save(os.path.join(OUTPUT_DIR, "y.npy"), y)
+
+    with open(os.path.join(OUTPUT_DIR, "labels.json"), "w") as f:
+        json.dump(label_map, f, indent=2)
+
+    print("\n✅ Dataset Ready")
+    print("Samples:", len(X))
+    print("Feature shape:", X.shape)
+
+
+if __name__ == "__main__":
+    build_dataset()
+
+
+Train
+import os
+import json
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+from sklearn.model_selection import train_test_split
+
+DATA_DIR = "output_static_v2"
+MODEL_DIR = "output_static_v2/model"
+
+BATCH_SIZE = 128
+EPOCHS = 150
+LR = 1e-3
+PATIENCE = 20
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+
+class SignDataset(Dataset):
+    def __init__(self, X, y, augment=False):
+        self.X = torch.tensor(X, dtype=torch.float32)
+        self.y = torch.tensor(y, dtype=torch.long)
+        self.augment = augment
+
+    def __len__(self):
+        return len(self.y)
+
+    def __getitem__(self, idx):
+        x = self.X[idx]
+        if self.augment:
+            x += torch.randn_like(x) * 0.015
+        return x, self.y[idx]
+
+
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(142, 512),
+            nn.BatchNorm1d(512),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+
+            nn.Linear(256, 128),
+            nn.ReLU(),
+
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def train():
+    X = np.load(os.path.join(DATA_DIR, "X.npy"))
+    y = np.load(os.path.join(DATA_DIR, "y.npy"))
+
+    with open(os.path.join(DATA_DIR, "labels.json")) as f:
+        labels = json.load(f)
+
+    X_train, X_val, y_train, y_val = train_test_split(
+        X, y, test_size=0.2, stratify=y, random_state=42
+    )
+
+    mean = X_train.mean(axis=0)
+    std = X_train.std(axis=0) + 1e-6
+
+    np.save(os.path.join(DATA_DIR, "mean.npy"), mean)
+    np.save(os.path.join(DATA_DIR, "std.npy"), std)
+
+    X_train = (X_train - mean) / std
+    X_val = (X_val - mean) / std
+
+    train_loader = DataLoader(
+        SignDataset(X_train, y_train, True),
+        batch_size=BATCH_SIZE,
+        shuffle=True
+    )
+
+    val_loader = DataLoader(
+        SignDataset(X_val, y_val),
+        batch_size=BATCH_SIZE
+    )
+
+    model = SignMLP(len(labels)).to(DEVICE)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LR)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, factor=0.5, patience=5
+    )
+
+    best_loss = float("inf")
+    patience = 0
+
+    for epoch in range(EPOCHS):
+        model.train()
+
+        for xb, yb in train_loader:
+            xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+            optimizer.zero_grad()
+            loss = criterion(model(xb), yb)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+
+        model.eval()
+        val_loss = 0
+        correct = 0
+        total = 0
+
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+                logits = model(xb)
+                loss = criterion(logits, yb)
+                val_loss += loss.item()
+                preds = logits.argmax(1)
+                correct += (preds == yb).sum().item()
+                total += yb.size(0)
+
+        val_loss /= len(val_loader)
+        acc = correct / total * 100
+        scheduler.step(val_loss)
+
+        print(f"Epoch {epoch+1} | Val Loss {val_loss:.4f} | Acc {acc:.2f}%")
+
+        if val_loss < best_loss:
+            best_loss = val_loss
+            patience = 0
+            torch.save(model.state_dict(),
+                       os.path.join(MODEL_DIR, "best_model.pt"))
+            print("✅ Saved best model")
+        else:
+            patience += 1
+            if patience >= PATIENCE:
+                print("⏹ Early stopping")
+                break
+
+
+if __name__ == "__main__":
+    train()
+
+
+export onnx
+import torch
+import torch.nn as nn
+import json
+import os
+import onnx
+
+DATA_DIR = "output_static_v2"
+MODEL_DIR = "output_static_v2/model"
+ONNX_PATH = os.path.join(MODEL_DIR, "sign_model.onnx")
+
+
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(142, 512),
+            nn.BatchNorm1d(512),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+
+            nn.Linear(256, 128),
+            nn.ReLU(),
+
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+def export():
+    with open(os.path.join(DATA_DIR, "labels.json")) as f:
+        labels = json.load(f)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    model = SignMLP(len(labels)).to(device)
+    model.load_state_dict(
+        torch.load(os.path.join(MODEL_DIR, "best_model.pt"),
+                   map_location=device)
+    )
+    model.eval()
+
+    dummy = torch.randn(1, 142).to(device)
+
+    torch.onnx.export(
+        model,
+        dummy,
+        ONNX_PATH,
+        input_names=["input"],
+        output_names=["logits"],
+        dynamic_axes={
+            "input": {0: "batch_size"},
+            "logits": {0: "batch_size"}
+        },
+        opset_version=18
+    )
+
+    model_onnx = onnx.load(ONNX_PATH)
+    onnx.checker.check_model(model_onnx)
+
+    print("✅ ONNX export successful and verified")
+
+
+if __name__ == "__main__":
+    export()
+
+
+onnx infer
+import onnxruntime as ort
+import numpy as np
+import json
+
+
+class SignONNX:
+    def __init__(self, model_path, labels_path, mean_path, std_path):
+        self.session = ort.InferenceSession(
+            model_path,
+            providers=["CPUExecutionProvider"]
+        )
+
+        with open(labels_path) as f:
+            self.labels = json.load(f)
+
+        self.mean = np.load(mean_path)
+        self.std = np.load(std_path)
+
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+
+    def _softmax(self, logits):
+        logits = logits - logits.max(axis=1, keepdims=True)
+        exp = np.exp(logits)
+        return exp / exp.sum(axis=1, keepdims=True)
+
+    def predict(self, features, threshold=0.75, top_k=3):
+        x = (features - self.mean) / self.std
+        x = x.astype(np.float32)[None, :]
+
+        logits = self.session.run(
+            [self.output_name],
+            {self.input_name: x}
+        )[0]
+
+        probs = self._softmax(logits)
+
+        top_indices = np.argsort(probs[0])[::-1][:top_k]
+
+        results = [
+            (self.labels[str(i)], float(probs[0, i]))
+            for i in top_indices
+        ]
+
+        best_label, best_conf = results[0]
+
+        if best_conf < threshold:
+            return "Unknown", best_conf, results
+
+        return best_label, best_conf, results
+
+realtime demo
+import cv2
+import time
+from collections import deque, Counter
+from landmark_extractor import HandLandmarkExtractor
+from onnx_infer import SignONNX
+
+extractor = HandLandmarkExtractor(static_image_mode=False)
+
+model = SignONNX(
+    "output_static_v2/model/sign_model.onnx",
+    "output_static_v2/labels.json",
+    "output_static_v2/mean.npy",
+    "output_static_v2/std.npy"
+)
+
+cap = cv2.VideoCapture(0)
+
+history = deque(maxlen=10)
+display_label = ""
+current_label = ""
+switch_counter = 0
+SWITCH_THRESHOLD = 5
+
+last_time = time.time()
+fps_history = deque(maxlen=10)
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    features = extractor.extract(frame)
+
+    if features is not None:
+        label, conf, _ = model.predict(features)
+
+        if label != "Unknown" and conf > 0.80:
+            history.append(label)
+        else:
+            history.clear()
+    else:
+        history.clear()
+
+    if history:
+        most_common, count = Counter(history).most_common(1)[0]
+
+        if most_common != current_label:
+            switch_counter += 1
+            if switch_counter >= SWITCH_THRESHOLD:
+                current_label = most_common
+                switch_counter = 0
+        else:
+            switch_counter = 0
+
+        display_label = current_label
+
+    # FPS smoothing
+    current_time = time.time()
+    fps = 1 / (current_time - last_time)
+    last_time = current_time
+
+    fps_history.append(fps)
+    smooth_fps = sum(fps_history) / len(fps_history)
+
+    if display_label:
+        cv2.putText(
+            frame,
+            f"{display_label}",
+            (20, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1,
+            (0, 255, 0),
+            2
+        )
+
+    cv2.putText(
+        frame,
+        f"FPS: {smooth_fps:.1f}",
+        (20, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 0),
+        2
+    )
+
+    cv2.imshow("Static Sign Language Recognition", frame)
+
+    if cv2.waitKey(1) & 0xFF == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+
+
+conversiontojson
+import numpy as np
+import json
+import os
+
+DATA_DIR = "output_static_v3"   # adjust if needed
+
+# Load .npy files
+mean = np.load(os.path.join(DATA_DIR, "mean.npy"))
+std = np.load(os.path.join(DATA_DIR, "std.npy"))
+
+# Convert to normal Python lists
+mean_list = mean.tolist()
+std_list = std.tolist()
+
+# Save as JSON
+with open(os.path.join(DATA_DIR, "mean.json"), "w") as f:
+    json.dump(mean_list, f)
+
+with open(os.path.join(DATA_DIR, "std.json"), "w") as f:
+    json.dump(std_list, f)
+
+print("✅ Converted mean.npy and std.npy to JSON")
+print("Mean length:", len(mean_list))
+print("Std length:", len(std_list))
+
+
+onnx browser expport
+import torch
+import torch.nn as nn
+import json
+import os
+import onnx
+
+# -------------------------
+# Paths
+# -------------------------
+
+DATA_DIR = "output_static_v3"
+MODEL_DIR = "output_static_v3/model"
+ONNX_PATH = os.path.join(MODEL_DIR, "sign_model.onnx")
+
+os.makedirs(MODEL_DIR, exist_ok=True)
+
+
+# -------------------------
+# Model Definition (MUST match training exactly)
+# -------------------------
+
+class SignMLP(nn.Module):
+    def __init__(self, num_classes):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(142, 512),
+            nn.BatchNorm1d(512),
+            nn.ReLU(),
+            nn.Dropout(0.4),
+
+            nn.Linear(512, 256),
+            nn.BatchNorm1d(256),
+            nn.ReLU(),
+            nn.Dropout(0.3),
+
+            nn.Linear(256, 128),
+            nn.ReLU(),
+
+            nn.Linear(128, num_classes)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+# -------------------------
+# Export Function
+# -------------------------
+
+def export():
+
+    print("🔄 Loading labels...")
+
+    with open(os.path.join(DATA_DIR, "labels.json")) as f:
+        labels = json.load(f)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    print("🔄 Loading trained weights...")
+
+    model = SignMLP(len(labels)).to(device)
+
+    model.load_state_dict(
+        torch.load(
+            os.path.join(MODEL_DIR, "best_model.pt"),
+            map_location=device
+        )
+    )
+
+    model.eval()
+
+    dummy_input = torch.randn(1, 142).to(device)
+
+    # 🧹 Delete old ONNX files to avoid corruption
+    if os.path.exists(ONNX_PATH):
+        os.remove(ONNX_PATH)
+
+    data_file = ONNX_PATH + ".data"
+    if os.path.exists(data_file):
+        os.remove(data_file)
+
+    print("🚀 Exporting ONNX (single file)...")
+
+    torch.onnx.export(
+    model,
+    dummy_input,
+    ONNX_PATH,
+    input_names=["input"],
+    output_names=["logits"],
+    dynamic_axes={
+        "input": {0: "batch_size"},
+        "logits": {0: "batch_size"}
+    },
+    opset_version=18,
+    do_constant_folding=True,
+    export_params=True,   # 🔥 ensures weights embedded
+    dynamo=False          # 🔥 forces legacy exporter (no .data file)
+)
+
+
+    print("🔍 Verifying ONNX file...")
+
+    model_onnx = onnx.load(ONNX_PATH)
+    onnx.checker.check_model(model_onnx)
+
+    print("✅ ONNX export successful!")
+    print("📁 File created:", ONNX_PATH)
+
+    if os.path.exists(ONNX_PATH + ".data"):
+        print("❌ ERROR: External .data file detected (should not happen)")
+    else:
+        print("✅ Confirmed: Single-file ONNX model (browser compatible)")
+
+
+# -------------------------
+# Run
+# -------------------------
+
+if __name__ == "__main__":
+    export()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//clearcommanddemonstration
+import cv2
+import time
+from collections import deque, Counter
+from landmark_extractor import HandLandmarkExtractor
+from onnx_infer import SignONNX
+
+# -------------------------
+# Initialize
+# -------------------------
+
+extractor = HandLandmarkExtractor(static_image_mode=False)
+
+model = SignONNX(
+    "output_static_v3/model/sign_model.onnx",
+    "output_static_v3/labels.json",
+    "output_static_v3/mean.npy",
+    "output_static_v3/std.npy"
+)
+
+cap = cv2.VideoCapture(0)
+
+# -------------------------
+# Word Buffer Config
+# -------------------------
+
+sentence = []
+last_added_word = None
+last_word_time = 0
+WORD_COOLDOWN = 1.2   # seconds
+
+CLEAR_STABLE_FRAMES = 8
+
+# -------------------------
+# Stabilization
+# -------------------------
+
+history = deque(maxlen=10)
+current_label = ""
+switch_counter = 0
+SWITCH_THRESHOLD = 5
+
+# -------------------------
+# FPS
+# -------------------------
+
+last_time = time.time()
+fps_history = deque(maxlen=10)
+
+# -------------------------
+# Main Loop
+# -------------------------
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+
+    features = extractor.extract(frame)
+
+    # -------------------------
+    # Prediction
+    # -------------------------
+
+    if features is not None:
+        label, conf, _ = model.predict(features)
+
+        if label != "Unknown" and conf > 0.80:
+            history.append(label)
+        else:
+            history.clear()
+    else:
+        history.clear()
+
+    # -------------------------
+    # Stabilize Label
+    # -------------------------
+
+    if history:
+        most_common, count = Counter(history).most_common(1)[0]
+
+        if most_common != current_label:
+            switch_counter += 1
+            if switch_counter >= SWITCH_THRESHOLD:
+                current_label = most_common
+                switch_counter = 0
+        else:
+            switch_counter = 0
+
+    # -------------------------
+    # Sentence Builder Logic
+    # -------------------------
+
+    current_time = time.time()
+
+    if current_label == "Clear":
+        if history.count("Clear") >= CLEAR_STABLE_FRAMES:
+            sentence = []
+            print("🧹 Sentence Cleared")
+            last_added_word = None
+            history.clear()
+            time.sleep(0.5)  # small delay to prevent retrigger
+
+    elif current_label and current_label != "Unknown":
+
+        if (
+            current_label != last_added_word and
+            current_time - last_word_time > WORD_COOLDOWN
+        ):
+            sentence.append(current_label)
+            last_added_word = current_label
+            last_word_time = current_time
+            print("Added:", current_label)
+
+    # -------------------------
+    # FPS
+    # -------------------------
+
+    current_time = time.time()
+    fps = 1 / (current_time - last_time)
+    last_time = current_time
+
+    fps_history.append(fps)
+    smooth_fps = sum(fps_history) / len(fps_history)
+
+    # -------------------------
+    # Display
+    # -------------------------
+
+    cv2.putText(
+        frame,
+        "Sentence:",
+        (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        " ".join(sentence),
+        (20, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (0, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"FPS: {smooth_fps:.1f}",
+        (20, 120),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (0, 255, 0),
+        2
+    )
+
+    cv2.imshow("Word-Level Sign Recognition (Test Mode)", frame)
+
+    if cv2.waitKey(1) & 0xFF == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()
